@@ -1,12 +1,15 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual, verify } from 'node:crypto';
 
 const hosts = new Map([['a100', 2], ['rtx4090', 5], ['v100-1', 2], ['v100-2', 2]]);
 const snapshots = new Map();
 const token = process.env.INGEST_TOKEN || '';
 if (token.length < 32) throw new Error('INGEST_TOKEN must be at least 32 characters');
 const html = await fs.readFile(new URL('./index.html', import.meta.url), 'utf8');
+const rtx4090PublicKey = await fs.readFile(
+  process.env.RTX4090_PUBLIC_KEY_PATH || new URL('./rtx4090_public.pem', import.meta.url)
+);
 const port = Number(process.env.PORT || 10000);
 
 function headers(type) {
@@ -26,6 +29,12 @@ function authorized(value) {
   const expected = Buffer.from('Bearer ' + token);
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
+function signedByRtx4090(value, body) {
+  if (typeof value !== 'string' || value.length > 512) return false;
+  const signature = Buffer.from(value, 'base64');
+  if (signature.length !== 256 || signature.toString('base64') !== value) return false;
+  return verify('sha256', Buffer.from(body), rtx4090PublicKey, signature);
+}
 function validSnapshot(s, now) {
   const count = hosts.get(s?.host);
   if (!count || !Number.isFinite(s.captured_at) || !Number.isFinite(s.received_at)) return false;
@@ -42,16 +51,18 @@ function validSnapshot(s, now) {
   }
   return true;
 }
-async function ingest(req, res) {
-  if (!authorized(req.headers.authorization)) return json(res, 401, { error: 'unauthorized' });
+async function ingest(req, res, signedHost = null) {
+  if (!signedHost && !authorized(req.headers.authorization)) return json(res, 401, { error: 'unauthorized' });
   let body = '';
   try {
     for await (const chunk of req) {
       body += chunk;
       if (body.length > 20000) return json(res, 413, { error: 'too large' });
     }
+    if (signedHost && !signedByRtx4090(req.headers['x-board-signature'], body)) return json(res, 401, { error: 'unauthorized' });
     const payload = JSON.parse(body);
     if (!Array.isArray(payload.hosts) || payload.hosts.length > hosts.size) return json(res, 400, { error: 'bad hosts' });
+    if (signedHost && (payload.hosts.length !== 1 || payload.hosts[0]?.host !== signedHost)) return json(res, 400, { error: 'bad hosts' });
     const now = Date.now();
     const seen = new Set();
     for (const s of payload.hosts) {
@@ -72,6 +83,7 @@ http.createServer(async (req, res) => {
   if (req.method === 'GET' && route === '/health') return json(res, 200, { ok: true });
   if (req.method === 'GET' && route === '/api/status') return json(res, 200, { hosts: [...snapshots.values()] });
   if (req.method === 'POST' && route === '/api/ingest') return ingest(req, res);
+  if (req.method === 'POST' && route === '/api/ingest/rtx4090') return ingest(req, res, 'rtx4090');
   if (req.method === 'GET' && route === '/') {
     res.writeHead(200, {
       ...headers('text/html; charset=utf-8'),
